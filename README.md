@@ -185,8 +185,9 @@ A launcher is judged on the delay between the keybind and the first frame, so th
 arranged to overlap rather than queue up. Worker threads start before GTK does — one builds the
 whole application list (GIO's `AppInfo::all()`, the usage counts, folding and sorting), and with
 `-b` a second captures and blurs the backdrop over its own Wayland connection — while the main
-thread brings the toolkit up. They are joined before the window is
-presented, which is the only ordering that has to hold: the screenshot must predate the map.
+thread brings the toolkit up. The list is collected once the rows can be filled, the backdrop
+only when the finished window is about to be presented, which is the only ordering that has to
+hold: the screenshot must predate the map.
 
 Three defaults exist purely to keep a process that lives for a few seconds from paying for
 things it never uses. Each one gives way to an explicit setting in the environment:
@@ -208,9 +209,9 @@ launchr:    34.8ms  gtk init
 launchr:    37.4ms  blurred
 launchr:    71.2ms  css loaded
 launchr:    71.2ms  items joined
-launchr:    71.2ms  backdrop collected
-launchr:    71.2ms  textures
 launchr:    75.7ms  rows filled
+launchr:    75.7ms  backdrop collected
+launchr:    75.7ms  textures
 launchr:   107.1ms  presented
 launchr:   144.2ms  first frame
 ```

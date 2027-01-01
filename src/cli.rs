@@ -72,12 +72,12 @@ where
                 return Ok(None);
             }
             "-l" | "--lines" => {
-                let lines: usize = parse_number(&flag, flag_value(&flag, attached, &mut args)?)?;
-                config.lines = lines.clamp(*config::LINES.start(), *config::LINES.end());
+                let lines = parse_number(&flag, flag_value(&flag, attached, &mut args)?)?;
+                config.lines = config::clamp(lines, config::LINES);
             }
             "-w" | "--width" => {
-                let width: i32 = parse_number(&flag, flag_value(&flag, attached, &mut args)?)?;
-                config.width = width.clamp(*config::WIDTH.start(), *config::WIDTH.end());
+                let width = parse_number(&flag, flag_value(&flag, attached, &mut args)?)?;
+                config.width = config::clamp(width, config::WIDTH);
             }
             "-p" | "--prompt" => config.placeholder = flag_value(&flag, attached, &mut args)?,
             "-q" | "--query" => config.query = flag_value(&flag, attached, &mut args)?,
@@ -95,21 +95,21 @@ where
                         None => DEFAULT_BLUR,
                     },
                 };
-                config.blur = radius.min(config::MAX_BLUR);
+                config.blur = config::clamp(radius, config::BLUR);
             }
             "--no-blur" => {
                 no_value(&flag, attached)?;
                 config.blur = 0;
             }
             "-d" | "--dim" => {
-                // `"nan".parse::<f64>()` succeeds and `f64::clamp` hands NaN
+                // `"nan".parse::<f64>()` succeeds and `clamp` hands NaN
                 // straight back, which would reach the stylesheet as
                 // `rgba(r, g, b, NaN)` and take the whole scrim out with it.
                 let dim: f64 = parse_number(&flag, flag_value(&flag, attached, &mut args)?)?;
                 if !dim.is_finite() {
                     return Err(format!("{flag} expects a number"));
                 }
-                config.dim = dim.clamp(*config::DIM.start(), *config::DIM.end());
+                config.dim = config::clamp(dim, config::DIM);
             }
             _ => return Err(format!("unknown argument: {flag}")),
         }

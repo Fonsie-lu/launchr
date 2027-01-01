@@ -43,7 +43,7 @@ Everything lives flat under `src/`, no submodule tree:
 | `src/config.rs` | `Config` (the merged settings) and `~/.config/launchr.json` loading/validation: `Colors`, `AppImageConfig`/`Icon`, clamp ranges. The file is read as a `serde_json` map through `Fields`, one key at a time, so a mistyped value, a bad color or a broken `appimages` entry falls back on its own with a stderr warning, and keys left over at the end are reported as unknown. No serde derive |
 | `src/apps.rs` | `Catalog::load` (usage store + GIO desktop entries + AppImages → `Entry`/`Target`), `Target::launch`, `LaunchEnv`, `exec_line` |
 | `src/rank.rs` | `rank` — the whole ranking policy — plus `weigh`, `popularity_bonus`, `take_top` |
-| `src/ui.rs` | layer-shell window, widget tree, stylesheet rendering, result rows (`Results`/`Row`), key handling, activation |
+| `src/ui.rs` | layer-shell window, widget tree, stylesheet rendering, result rows (`Launcher`/`Row`), key handling, activation |
 | `src/capture.rs` | standalone `wlr-screencopy-v1` client over its own Wayland connection (raw `wayland-client`, not GTK's). Also the protocol knowledge the blur needs: `channel_shifts` (8- and 10-bit `wl_shm` formats as bit offsets in a little-endian `u32`) and `orientation` (output transform + `y_invert` → `blur::Orientation`) |
 | `src/blur.rs` | pure image ops: downscale + 3-pass separable box blur approximating Gaussian, with the output's orientation folded in (mirrors in the downscale's reads, the transposition in the blur's) |
 | `src/matcher.rs` | fuzzy subsequence scorer plus `fold` (lowercase + strip diacritics), no GTK dependency |
@@ -79,18 +79,28 @@ a flag; `colors`, `font_size`, and `appimages` are file-only, and `width`, `plac
 `query` are flag-only. AppImages get folded into the same `Entry`/`Target` list as `.desktop`
 entries in `Catalog::load`, so search, ranking, and `usage.tsv` popularity tracking treat them
 identically — the only branch point is `Target::Desktop` vs. `Target::AppImage` in
-`Row::show` (icon lookup: an AppImage's `Icon::Name` or `Icon::File`) and `Target::launch`, where
+`Target::icon` (an AppImage's `Icon::Name` or `Icon::File`) and `Target::launch`, where
 an AppImage gets a `gio::AppInfo` made on the spot with `create_from_commandline` from
 `exec_line` (shell-quoted, `%` doubled — GIO expands field codes, then shell-splits) and is
 started with `launch_uris_as_manager_with_fds` (`gio-unix`'s `v2_58` feature) so its stdio is
 `/dev/null`, as it always was. Both go through the same `AppLaunchContext`, so both get
 `LaunchEnv`'s restored environment and an xdg-activation token.
 
+`$XDG_CONFIG_HOME/launchr.json` is used instead of `~/.config/launchr.json` when that variable is
+set to an absolute path.
+
+A new or changed setting has to be kept in step by hand in `Config::default()`, the clamp ranges
+in `config.rs`, `HELP` in `cli.rs`, and the README's Usage and Configuration sections; no test
+checks that they agree.
+
 ### Startup sequencing (the part that matters for perf-sensitive changes)
 
-The core design constraint: worker threads start *before* `gtk::init`, and are joined only
-right before the window is mapped — the one ordering invariant that must hold is "screenshot
-before map" (the launcher must never capture itself).
+The core design constraint: worker threads start *before* `gtk::init`, and each is waited for
+only where its result is needed — the catalog before the rows are filled, the backdrop right
+before the window is mapped. The one ordering invariant that must hold is "screenshot before
+map" (the launcher must never capture itself), which is why `ui` comes in two halves:
+`ui::build` makes the whole window, rows included, and maps nothing, so it overlaps with a
+capture still in flight; `Overlay::present` takes the backdrops and maps.
 
 - `GSK_RENDERER` and `GTK_THEME` are pinned by `LaunchEnv::pin` in the `unsafe` block at the
   top of `main`, before any thread exists. Not a style choice: glibc's `setenv` can reallocate
@@ -143,12 +153,21 @@ before map" (the launcher must never capture itself).
   dropped, GTK falls back to the default theme, same look, old cost). `~/.config/gtk-4.0/gtk.css`
   is still loaded by `GtkSettings` whatever `GTK_THEME` says, and a theme installer's symlink
   there can be the largest single cost left (~30ms for a 238KB one).
+- `panic = "abort"` is release-only: a panicking worker kills the release binary, while in dev and
+  test builds `main` falls back to an empty list or a dim-only window.
 
 If you touch `main.rs`'s startup path, capture, or blur, re-check timing with
 `LAUNCHR_TIMING=1` rather than assuming a change is free — see README "Startup" for the expected
 breakdown and reference numbers. The `first frame` mark is the end of the first paint (a
 frame clock `after-paint` handler), not a tick callback: ticks run before layout and paint, and
 the first paint is some 35ms of software rendering on its own.
+
+### Activation
+
+`Launcher::activate` runs in a fixed order: launch, `window.close()`, `display.flush()`, then
+`usage.record`. Recording fsyncs the store, so the window must be gone first. `close()` only
+queues the surface's destruction, hence the explicit flush, which also returns the keyboard to
+the app being started. A failed launch is not recorded.
 
 ### Ranking
 
@@ -172,11 +191,13 @@ Field weights go through `weigh`, not a plain multiply: `score` goes negative fo
 a long field, and multiplying a negative by a weight below one makes it *larger*, which would put
 `Comment=` above `Keywords=` exactly when both matched badly.
 
-Result rows are built once (`Results::new`) and refilled in place by `Results::refresh`, with
-unused rows hidden rather than removed, so a row's index and its position in `State::shown` stay
-the same number. Each `Row` remembers the entry index it is showing and skips the refill when a
-keystroke did not move it, which is what keeps the icon theme lookup out of the per-keystroke
-path.
+Result rows are built once (`Launcher::new`) and refilled in place by `Launcher::refresh`, with
+unused rows hidden rather than removed, so a row's index in the `ListBox` and its position in
+`Launcher::rows` stay the same number. Each `Row` remembers the entry index it is showing and
+skips the refill when a keystroke did not move it, which is what keeps the icon theme lookup out
+of the per-keystroke path. That index is also the only record of what is displayed, and the
+`ListBox`'s own selection the only record of what is highlighted; do not add a second copy of
+either.
 
 `Comment=`/`Keywords=`/`GenericName=` are folded into the searchable text at
 lower weight than the app name (`apps::weight`) but are never displayed.

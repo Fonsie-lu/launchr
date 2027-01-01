@@ -6,6 +6,7 @@
 
 use crate::apps::Entry;
 use crate::matcher;
+use std::cmp::Reverse;
 
 /// Apply a field's weight to the score it produced.
 ///
@@ -25,21 +26,19 @@ fn popularity_bonus(count: u32) -> i32 {
     if count == 0 { 0 } else { (((count + 1) as f32).ln() * 40.0) as i32 }
 }
 
-/// Keep the `lines` best of `ranked` in order and drop the rest. Generic so
-/// each caller's comparison inlines — this runs over the whole entry list on
-/// the startup path, where a trait object's indirect call blocks that.
-fn take_top<F>(ranked: &mut Vec<(usize, i32)>, lines: usize, mut compare: F)
-where
-    F: FnMut(&(usize, i32), &(usize, i32)) -> std::cmp::Ordering,
-{
+/// Keep the `lines` entries of `ranked` with the lowest keys, in order, and
+/// drop the rest. Generic so each caller's key inlines — this runs over the
+/// whole entry list on the startup path, where a trait object's indirect call
+/// blocks that.
+fn take_top<T, K: Ord>(ranked: &mut Vec<T>, lines: usize, key: impl Fn(&T) -> K) {
     // Only `lines` rows are ever displayed, so pull them out with a partial
     // sort and order those. On an empty query that is the difference between
     // ordering six entries and ordering a few thousand.
     if ranked.len() > lines {
-        ranked.select_nth_unstable_by(lines, &mut compare);
+        ranked.select_nth_unstable_by_key(lines, &key);
         ranked.truncate(lines);
     }
-    ranked.sort_by(compare);
+    ranked.sort_unstable_by_key(key);
 }
 
 /// Pick the entries to show for `query`, best first, at most `lines` of them.
@@ -50,18 +49,14 @@ pub fn rank(entries: &[Entry], query: &str, lines: usize) -> Vec<usize> {
 
     // In both branches below `entries` is in folded-name order, so the index is
     // the alphabetical tie break and no name has to be folded again here. It
-    // also makes each comparison a total order, which is what lets `take_top`
-    // produce a stable, deterministic list.
+    // also makes every key unique, which is what lets `take_top` produce a
+    // deterministic list out of unstable sorts.
     if needle.is_empty() {
-        let mut ranked: Vec<(usize, i32)> = (0..entries.len()).map(|i| (i, 0)).collect();
-        take_top(&mut ranked, lines, |&(ai, _), &(bi, _)| {
-            let (a, b) = (&entries[ai], &entries[bi]);
-            b.count
-                .cmp(&a.count)
-                .then_with(|| b.last_used.cmp(&a.last_used))
-                .then_with(|| ai.cmp(&bi))
+        let mut shown: Vec<usize> = (0..entries.len()).collect();
+        take_top(&mut shown, lines, |&i| {
+            (Reverse(entries[i].count), Reverse(entries[i].last_used), i)
         });
-        return ranked.into_iter().map(|(i, _)| i).collect();
+        return shown;
     }
 
     let mut ranked: Vec<(usize, i32)> = entries
@@ -76,12 +71,8 @@ pub fn rank(entries: &[Entry], query: &str, lines: usize) -> Vec<usize> {
             Some((i, best + popularity_bonus(entry.count)))
         })
         .collect();
-    take_top(&mut ranked, lines, |&(ai, asc), &(bi, bsc)| {
-        let (a, b) = (&entries[ai], &entries[bi]);
-        bsc.cmp(&asc)
-            .then_with(|| b.count.cmp(&a.count))
-            .then_with(|| a.name.len().cmp(&b.name.len()))
-            .then_with(|| ai.cmp(&bi))
+    take_top(&mut ranked, lines, |&(i, score)| {
+        (Reverse(score), Reverse(entries[i].count), entries[i].name.len(), i)
     });
     ranked.into_iter().map(|(i, _)| i).collect()
 }

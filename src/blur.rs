@@ -35,17 +35,12 @@ pub struct Image {
 }
 
 /// Downscale `frame`, blur it, and hand back something ready to upload as a
-/// texture. `radius` is expressed in full resolution pixels.
+/// texture. `radius` is expressed in full resolution pixels, and is at least
+/// one: a radius of zero means no screenshot is taken in the first place.
 pub fn blurred(frame: &Frame, radius: u32) -> Option<Image> {
     let factor = scale_factor(frame.width, frame.height);
     let mut image = downscale(frame, factor)?;
-    let transpose = frame.orientation.transpose;
-    if radius > 0 {
-        box_blur(&mut image, (radius / factor).max(1), transpose);
-    } else if transpose {
-        let mut scratch = vec![0; image.rgb.len()];
-        transpose_into(&mut image, &mut scratch);
-    }
+    box_blur(&mut image, (radius / factor).max(1), frame.orientation.transpose);
     Some(image)
 }
 
@@ -162,9 +157,6 @@ fn box_blur(image: &mut Image, radius: u32, transposed: bool) {
 /// `PASSES` box passes along every row, edges clamped to the outermost pixel.
 fn blur_rows(image: &mut Image, scratch: &mut Vec<u8>, radius: u32) {
     let row_len = image.width as usize * 3;
-    if image.width <= 1 {
-        return;
-    }
     let window = Divisor::new(radius * 2 + 1);
     for _ in 0..PASSES {
         for (src, dst) in image.rgb.chunks_exact(row_len).zip(scratch.chunks_exact_mut(row_len)) {
@@ -226,6 +218,7 @@ fn transpose_into(image: &mut Image, scratch: &mut Vec<u8>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::capture::Mapping;
 
     fn solid(width: u32, height: u32, color: [u8; 3]) -> Image {
         Image { width, height, rgb: color.repeat((width * height) as usize) }
@@ -247,7 +240,7 @@ mod tests {
             stride: width * 4,
             channels: [16, 8, 0],
             orientation: Orientation::default(),
-            data: data.into(),
+            data: Mapping::holding(&data),
         }
     }
 
@@ -358,7 +351,7 @@ mod tests {
 
         // XRGB2101010: the top eight of each ten bits.
         let pixel = (0x3ffu32 << 20) | (0x200 << 10) | 0x004;
-        frame.data = pixel.to_le_bytes().repeat(4).into();
+        frame.data = Mapping::holding(&pixel.to_le_bytes().repeat(4));
         frame.channels = [22, 12, 2];
         assert_eq!(downscale(&frame, 2).unwrap().rgb, [255, 128, 1]);
     }
@@ -412,13 +405,5 @@ mod tests {
         frame.orientation = crate::capture::orientation(Transform::Normal, true);
         let image = downscale(&frame, 2).unwrap();
         assert_eq!((image.rgb[0], image.rgb[6]), (255, 0));
-    }
-
-    #[test]
-    fn a_transposed_frame_is_transposed_without_a_blur_too() {
-        let mut frame = xrgb_frame(8, 4, |_, _| grey(9));
-        frame.orientation.transpose = true;
-        let image = blurred(&frame, 0).unwrap();
-        assert_eq!((image.width, image.height), (4, 8));
     }
 }

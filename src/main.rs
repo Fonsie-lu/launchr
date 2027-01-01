@@ -151,10 +151,16 @@ fn main() -> glib::ExitCode {
     let catalog = catalog_job.join().unwrap_or_default();
     timing::mark("items joined");
 
-    let backdrops = capture_job.map_or_else(Vec::new, collect_backdrops);
-
+    // Everything up to the map is done before the backdrop is waited for:
+    // building the window takes about as long as the capture still needs at
+    // this point, so the two overlap instead of queueing up.
     let main_loop = glib::MainLoop::new(None, false);
-    ui::build_ui(&main_loop, &config, backdrops, catalog, launch_env, activation_token);
+    let overlay = ui::build(&main_loop, &config, catalog, launch_env);
+    timing::mark("rows filled");
+
+    // "Screenshot before map": nothing may be presented above this line.
+    let backdrops = capture_job.map_or_else(Vec::new, collect_backdrops);
+    overlay.present(backdrops, activation_token);
     main_loop.run();
     timing::mark("exit");
     glib::ExitCode::SUCCESS

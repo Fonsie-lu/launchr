@@ -1,18 +1,17 @@
 //! The layer-shell window: widget tree, stylesheet, key handling, and the
 //! glue between the result rows and the ranking.
 
-use crate::apps::{Catalog, Entry, LaunchEnv, Target};
+use crate::apps::{Catalog, LaunchEnv};
 use crate::blur;
-use crate::config::{self, Colors, Config, Icon};
+use crate::config::{self, Colors, Config};
 use crate::rank;
 use crate::timing;
 use gtk::gdk;
-use gtk::gio;
 use gtk::glib;
 use gtk::prelude::*;
 use gtk4 as gtk;
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::rc::Rc;
 
 const NAMESPACE: &str = "launchr";
@@ -83,14 +82,6 @@ pub fn load_css(config: &Config) {
     );
 }
 
-/// What the result rows are showing. Only ever borrowed for the length of one
-/// handler.
-struct State {
-    catalog: Catalog,
-    /// Indices into `catalog.entries`, in the order currently displayed.
-    shown: Vec<usize>,
-}
-
 /// One result row. The widgets are built once and refilled as the query
 /// changes, so a keystroke costs a label and an icon update instead of tearing
 /// down and rebuilding the whole list.
@@ -98,16 +89,17 @@ struct Row {
     row: gtk::ListBoxRow,
     icon: gtk::Image,
     name: gtk::Label,
-    /// Index into `Catalog::entries` currently displayed. Entry indices are
-    /// fixed for the life of the process, so this is enough to skip a refill —
-    /// and the icon lookup inside it — for a row a keystroke did not move.
+    /// Index into `Catalog::entries` currently displayed, or `None` while the
+    /// row is hidden. Entry indices are fixed for the life of the process, so
+    /// this is enough to skip a refill — and the icon lookup inside it — for a
+    /// row a keystroke did not move.
     shown: Cell<Option<usize>>,
 }
 
 impl Row {
     fn new() -> Self {
         // Never empty, so an unfilled row measures the same as a filled one —
-        // see `Results::reserve_full_height`.
+        // see `Launcher::reserve_full_height`.
         let icon = gtk::Image::from_icon_name(FALLBACK_ICON);
         icon.set_pixel_size(40);
         // `max_width_chars(1)` lets the label shrink below its natural size,
@@ -134,25 +126,17 @@ impl Row {
         Row { row, icon, name, shown: Cell::new(None) }
     }
 
-    /// Display `entry`. Nothing outside these two methods touches `shown`, so
-    /// it cannot drift out of step with what the widgets are holding.
-    fn show(&self, index: usize, entry: &Entry, target: &Target) {
+    /// Display entry `index` of `catalog`. Nothing outside these two methods
+    /// sets `shown`, so it cannot drift out of step with what the widgets are
+    /// holding.
+    fn show(&self, index: usize, catalog: &Catalog) {
         // Narrowing a query usually leaves the top rows where they were, and
         // the icon lookup below is the expensive half of this method.
         if self.shown.replace(Some(index)) != Some(index) {
-            self.name.set_label(&entry.name);
-            match target {
-                Target::Desktop(info) => match info.icon() {
-                    Some(gicon) => self.icon.set_from_gicon(&gicon),
-                    None => self.icon.set_icon_name(Some(FALLBACK_ICON)),
-                },
-                Target::AppImage(app) => match &app.icon {
-                    Some(Icon::Name(name)) => self.icon.set_icon_name(Some(name)),
-                    Some(Icon::File(path)) => {
-                        self.icon.set_from_gicon(&gio::FileIcon::new(&gio::File::for_path(path)))
-                    }
-                    None => self.icon.set_icon_name(Some(FALLBACK_ICON)),
-                },
+            self.name.set_label(&catalog.entries[index].name);
+            match catalog.targets[index].icon() {
+                Some(icon) => self.icon.set_from_gicon(&icon),
+                None => self.icon.set_icon_name(Some(FALLBACK_ICON)),
             }
         }
         self.row.set_visible(true);
@@ -164,20 +148,21 @@ impl Row {
     }
 }
 
-/// The result list: a fixed set of rows, one per displayable line, and which
-/// of them is highlighted. Rows beyond the current result count are hidden
-/// rather than removed, which keeps a row's index and its position in
-/// `State::shown` the same number.
-struct Results {
+/// The result list and what it launches: a fixed set of rows, one per
+/// displayable line. Rows beyond the current result count are hidden rather
+/// than removed, which keeps a row's index in `list` and its position in
+/// `rows` the same number. Which row is highlighted is the list's selection,
+/// and nothing else keeps a copy of it.
+struct Launcher {
+    window: gtk::Window,
     list: gtk::ListBox,
     rows: Vec<Row>,
-    /// Highlighted row. Kept outside `State` because GTK fires `row-selected`
-    /// synchronously from inside code that already holds the `State` borrow.
-    selected: Cell<usize>,
+    catalog: Catalog,
+    env: LaunchEnv,
 }
 
-impl Results {
-    fn new(lines: usize) -> Self {
+impl Launcher {
+    fn new(window: gtk::Window, lines: usize, catalog: Catalog, env: LaunchEnv) -> Self {
         let list = gtk::ListBox::builder()
             .css_classes(["results"])
             .selection_mode(gtk::SelectionMode::Browse)
@@ -188,37 +173,29 @@ impl Results {
         for row in &rows {
             list.append(&row.row);
         }
-        Results { list, rows, selected: Cell::new(0) }
+        Launcher { window, list, rows, catalog, env }
     }
 
-    /// Rank for `query` and refill the rows. `rows` was built with one row per
-    /// displayable line, so it is the row count as well as the widgets — there
-    /// is no separate `lines` to fall out of step with it.
-    fn refresh(&self, state: &RefCell<State>, query: &str) {
-        let mut state = state.borrow_mut();
-        let State { catalog, shown } = &mut *state;
-        *shown = rank::rank(&catalog.entries, query, self.rows.len());
-        self.selected.set(0);
-
+    /// Rank for `query` and refill the rows, highlighting the first. `rows` was
+    /// built with one row per displayable line, so it is the row count as well
+    /// as the widgets — there is no separate `lines` to fall out of step with
+    /// it.
+    fn refresh(&self, query: &str) {
+        let shown = rank::rank(&self.catalog.entries, query, self.rows.len());
         for (position, row) in self.rows.iter().enumerate() {
             match shown.get(position) {
-                Some(&index) => row.show(index, &catalog.entries[index], &catalog.targets[index]),
+                Some(&index) => row.show(index, &self.catalog),
                 None => row.hide(),
             }
         }
-        if shown.is_empty() {
-            self.list.select_row(None::<&gtk::ListBoxRow>);
-        } else {
-            self.list.select_row(Some(&self.rows[0].row));
-        }
+        self.list.select_row(self.rows.first().filter(|_| !shown.is_empty()).map(|row| &row.row));
     }
 
-    fn move_selection(&self, state: &RefCell<State>, step: Step) {
-        let len = state.borrow().shown.len();
-        let Some(next) = step.from(self.selected.get(), len) else { return };
-        self.selected.set(next);
-        if let Some(row) = self.rows.get(next) {
-            self.list.select_row(Some(&row.row));
+    fn move_selection(&self, step: Step) {
+        let Some(selected) = self.list.selected_row() else { return };
+        let len = self.rows.iter().filter(|row| row.shown.get().is_some()).count();
+        if let Some(next) = step.from(selected.index() as usize, len) {
+            self.list.select_row(Some(&self.rows[next].row));
         }
     }
 
@@ -234,6 +211,34 @@ impl Results {
             if natural > 0 {
                 self.list.set_height_request(natural * self.rows.len() as i32);
             }
+        }
+    }
+
+    fn activate_selected(&self) {
+        if let Some(row) = self.list.selected_row() {
+            self.activate(&row);
+        }
+    }
+
+    /// Launch the entry `row` is showing and record the hit.
+    fn activate(&self, row: &gtk::ListBoxRow) {
+        let Some(index) = self.rows[row.index() as usize].shown.get() else { return };
+
+        let display = WidgetExt::display(&self.window);
+        let launched = self.catalog.targets[index]
+            .launch(&self.env, display.app_launch_context().upcast_ref())
+            .inspect_err(|message| eprintln!("launchr: failed to launch {message}"))
+            .is_ok();
+        // Close first: recording the launch flushes the store to disk, and there
+        // is no reason for the launcher to stay on screen while that happens.
+        // Closing only queues the surface's destruction, though, and nothing
+        // would send it to the compositor before the main loop runs again — after
+        // the flushes — so it is pushed out here, which also hands the keyboard
+        // back for the app that is starting.
+        self.window.close();
+        display.flush();
+        if launched {
+            self.catalog.usage.borrow_mut().record(&self.catalog.entries[index].id);
         }
     }
 }
@@ -258,38 +263,6 @@ impl Step {
             Step::Page(delta) => (current as i32 + delta).clamp(0, last),
         };
         Some(next as usize)
-    }
-}
-
-/// Launch the entry at `position` in the displayed list and record the hit.
-fn activate(state: &RefCell<State>, env: &LaunchEnv, position: usize, window: &gtk::Window) {
-    // Cloned out so no borrow is held while GIO launches.
-    let picked = {
-        let state = state.borrow();
-        state.shown.get(position).map(|&index| {
-            (state.catalog.targets[index].clone(), state.catalog.entries[index].id.clone())
-        })
-    };
-    let Some((target, id)) = picked else { return };
-
-    let display = WidgetExt::display(window);
-    let launched = match target.launch(env, display.app_launch_context().upcast_ref()) {
-        Ok(()) => true,
-        Err(message) => {
-            eprintln!("launchr: failed to launch {message}");
-            false
-        }
-    };
-    // Close first: recording the launch flushes the store to disk, and there
-    // is no reason for the launcher to stay on screen while that happens.
-    // Closing only queues the surface's destruction, though, and nothing
-    // would send it to the compositor before the main loop runs again — after
-    // the flushes — so it is pushed out here, which also hands the keyboard
-    // back for the app that is starting.
-    window.close();
-    display.flush();
-    if launched {
-        state.borrow_mut().catalog.usage.record(&id);
     }
 }
 
@@ -390,57 +363,49 @@ fn dismiss_on_click_outside(window: &gtk::Window, area: &gtk::Box, panel: &gtk::
 
 /// The launcher's keys, caught in the capture phase so the entry never sees
 /// them: Escape, Enter, and moving the highlight.
-fn handle_keys(
-    window: &gtk::Window,
-    state: &Rc<RefCell<State>>,
-    results: &Rc<Results>,
-    env: &Rc<LaunchEnv>,
-) {
+fn handle_keys(launcher: &Rc<Launcher>) {
     let keys = gtk::EventControllerKey::new();
     keys.set_propagation_phase(gtk::PropagationPhase::Capture);
     keys.connect_key_pressed({
-        let state = state.clone();
-        let results = results.clone();
-        let env = env.clone();
-        let window = window.clone();
+        let launcher = launcher.clone();
         move |_, key, _, modifier| {
             let ctrl = modifier.contains(gdk::ModifierType::CONTROL_MASK);
             // Lowered so Ctrl+N still moves with Caps Lock on.
-            let step = match key.to_lower() {
-                gdk::Key::Escape => {
-                    window.close();
-                    return glib::Propagation::Stop;
-                }
-                gdk::Key::Return | gdk::Key::KP_Enter => {
-                    activate(&state, &env, results.selected.get(), &window);
-                    return glib::Propagation::Stop;
-                }
-                gdk::Key::Down | gdk::Key::Tab => Step::Row(1),
-                gdk::Key::n | gdk::Key::j if ctrl => Step::Row(1),
-                gdk::Key::Up | gdk::Key::ISO_Left_Tab => Step::Row(-1),
-                gdk::Key::p | gdk::Key::k if ctrl => Step::Row(-1),
-                gdk::Key::Page_Down => Step::Page(PAGE),
-                gdk::Key::Page_Up => Step::Page(-PAGE),
+            match key.to_lower() {
+                gdk::Key::Escape => launcher.window.close(),
+                gdk::Key::Return | gdk::Key::KP_Enter => launcher.activate_selected(),
+                gdk::Key::Down | gdk::Key::Tab => launcher.move_selection(Step::Row(1)),
+                gdk::Key::n | gdk::Key::j if ctrl => launcher.move_selection(Step::Row(1)),
+                gdk::Key::Up | gdk::Key::ISO_Left_Tab => launcher.move_selection(Step::Row(-1)),
+                gdk::Key::p | gdk::Key::k if ctrl => launcher.move_selection(Step::Row(-1)),
+                gdk::Key::Page_Down => launcher.move_selection(Step::Page(PAGE)),
+                gdk::Key::Page_Up => launcher.move_selection(Step::Page(-PAGE)),
                 _ => return glib::Propagation::Proceed,
-            };
-            results.move_selection(&state, step);
+            }
             glib::Propagation::Stop
         }
     });
-    window.add_controller(keys);
+    launcher.window.add_controller(keys);
 }
 
-pub fn build_ui(
+/// The finished window, not on screen yet: all it lacks is its backdrop.
+pub struct Overlay {
+    window: gtk::Window,
+    picture: gtk::Picture,
+    entry: gtk::Entry,
+}
+
+/// Build the whole window with the results for the starting query already in
+/// it. Nothing here maps a surface, so it may run while the screen is still
+/// being captured; [`Overlay::present`] may not.
+pub fn build(
     main_loop: &glib::MainLoop,
     config: &Config,
-    backdrops: Vec<Backdrop>,
     catalog: Catalog,
     env: LaunchEnv,
-    activation_token: Option<String>,
-) {
-    let state = Rc::new(RefCell::new(State { catalog, shown: Vec::new() }));
-    let env = Rc::new(env);
+) -> Overlay {
     let window = overlay_window(main_loop);
+    let launcher = Rc::new(Launcher::new(window.clone(), config.lines, catalog, env));
 
     let entry = gtk::Entry::builder()
         .placeholder_text(&config.placeholder)
@@ -450,8 +415,6 @@ pub fn build_ui(
         .hexpand(true)
         .build();
 
-    let results = Rc::new(Results::new(config.lines));
-
     let panel = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
         .css_classes(["panel"])
@@ -460,75 +423,64 @@ pub fn build_ui(
         .valign(gtk::Align::Center)
         .build();
     panel.append(&entry);
-    panel.append(&results.list);
+    panel.append(&launcher.list);
 
     let dim = gtk::Box::builder().css_classes(["dim"]).hexpand(true).vexpand(true).build();
     dim.append(&panel);
 
     let picture =
         gtk::Picture::builder().content_fit(gtk::ContentFit::Fill).can_shrink(true).build();
-    if let Some(first) = backdrops.first() {
-        picture.set_paintable(Some(&first.texture));
-    }
-
     let stack = gtk::Overlay::builder().child(&picture).build();
     stack.add_overlay(&dim);
     window.set_child(Some(&stack));
 
-    window.connect_map(move |window| match_backdrop(window, &picture, &backdrops));
-    // `main` took the token out of the environment before GDK could; this is
-    // where GDK would have used it, once the surface exists.
-    if let Some(token) = activation_token {
-        window.connect_map(move |window| {
-            if let Some(toplevel) = window.surface().and_downcast::<gdk::Toplevel>() {
-                toplevel.set_startup_id(&token);
-            }
-        });
-    }
-
-    // Weak: the list owns this handler, and `Results` owns the list.
-    results.list.connect_row_selected({
-        let results = Rc::downgrade(&results);
-        move |_, row| {
-            if let (Some(row), Some(results)) = (row, results.upgrade()) {
-                results.selected.set(row.index().max(0) as usize);
-            }
-        }
-    });
-
-    results.list.connect_row_activated({
-        let state = state.clone();
-        let env = env.clone();
-        let window = window.clone();
-        move |_, row| activate(&state, &env, row.index().max(0) as usize, &window)
-    });
-
-    entry.connect_activate({
-        let state = state.clone();
-        let env = env.clone();
-        let results = results.clone();
-        let window = window.clone();
-        move |_| activate(&state, &env, results.selected.get(), &window)
-    });
-
     dismiss_on_click_outside(&window, &dim, &panel);
-    handle_keys(&window, &state, &results, &env);
+    handle_keys(&launcher);
+    launcher.list.connect_row_activated({
+        let launcher = launcher.clone();
+        move |_, row| launcher.activate(row)
+    });
+    entry.connect_activate({
+        let launcher = launcher.clone();
+        move |_| launcher.activate_selected()
+    });
 
-    results.reserve_full_height();
+    launcher.reserve_full_height();
     // Fill the rows for the starting query before wiring up `changed`: the
     // entry already carries `config.query`, so connecting first would have the
     // signal repeat this same pass for nothing.
-    results.refresh(&state, &config.query);
-    timing::mark("rows filled");
-    entry.connect_changed(move |entry| results.refresh(&state, &entry.text()));
+    launcher.refresh(&config.query);
+    entry.connect_changed(move |entry| launcher.refresh(&entry.text()));
 
-    if timing::enabled() {
-        mark_first_frame(&window);
+    Overlay { window, picture, entry }
+}
+
+impl Overlay {
+    /// Put the window on screen over its backdrop.
+    pub fn present(self, backdrops: Vec<Backdrop>, activation_token: Option<String>) {
+        let Overlay { window, picture, entry } = self;
+        if let Some(first) = backdrops.first() {
+            picture.set_paintable(Some(&first.texture));
+        }
+        window.connect_map(move |window| match_backdrop(window, &picture, &backdrops));
+        // `main` took the token out of the environment before GDK could; this is
+        // where GDK would have used it, once the surface exists.
+        if let Some(token) = activation_token {
+            window.connect_map(move |window| {
+                if let Some(toplevel) = window.surface().and_downcast::<gdk::Toplevel>() {
+                    toplevel.set_startup_id(&token);
+                }
+            });
+        }
+
+        if timing::enabled() {
+            mark_first_frame(&window);
+        }
+        window.present();
+        timing::mark("presented");
+        entry.grab_focus();
+        entry.set_position(-1);
     }
-    window.present();
-    timing::mark("presented");
-    entry.grab_focus();
-    entry.set_position(-1);
 }
 
 #[cfg(test)]

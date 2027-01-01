@@ -34,35 +34,13 @@ pub struct Frame {
     pub channels: [u32; 3],
     /// What turns the buffer into the picture on the output.
     pub orientation: Orientation,
-    pub data: Pixels,
+    pub data: Mapping,
 }
 
-/// The captured pixels. The compositor writes them into a memfd we hand it, so
-/// the shared mapping is read straight out of that — a full screen frame is
-/// several megabytes and copying it out first is pure latency.
-pub enum Pixels {
-    Mapped(Mapping),
-    Owned(Vec<u8>),
-}
-
-impl Deref for Pixels {
-    type Target = [u8];
-
-    fn deref(&self) -> &[u8] {
-        match self {
-            Pixels::Mapped(mapping) => mapping,
-            Pixels::Owned(data) => data,
-        }
-    }
-}
-
-impl From<Vec<u8>> for Pixels {
-    fn from(data: Vec<u8>) -> Self {
-        Pixels::Owned(data)
-    }
-}
-
-/// A read-only shared mapping of the capture buffer.
+/// A read-only shared mapping of the capture buffer. The compositor writes the
+/// pixels into a memfd we hand it, so they are read straight out of that — a
+/// full screen frame is several megabytes and copying it out first is pure
+/// latency.
 pub struct Mapping {
     ptr: NonNull<u8>,
     len: usize,
@@ -87,6 +65,14 @@ impl Mapping {
         }
         .ok()?;
         Some(Mapping { ptr: NonNull::new(ptr.cast())?, len })
+    }
+
+    /// A mapping of a memfd that holds `data`, for the blur's fixtures.
+    #[cfg(test)]
+    pub fn holding(data: &[u8]) -> Self {
+        let mut file = File::from(memfd(data.len() as u64).unwrap());
+        std::io::Write::write_all(&mut file, data).unwrap();
+        Mapping::new(&file, data.len()).unwrap()
     }
 }
 
@@ -180,17 +166,17 @@ fn try_capture(deadline: Instant) -> Result<Vec<Frame>, String> {
         if !slot.ready || (want_names && output.connector.is_none()) {
             continue;
         }
-        let (Some(file), Some(channels)) = (slot.file.as_ref(), slot.channels) else { continue };
-        let size = slot.stride as usize * slot.height as usize;
-        let Some(mapping) = Mapping::new(file, size) else { continue };
+        let (Some(offer), Some(file)) = (slot.offer, &slot.file) else { continue };
+        let size = offer.stride as usize * offer.height as usize;
+        let Some(data) = Mapping::new(file, size) else { continue };
         frames.push(Frame {
             connector: output.connector.clone(),
-            width: slot.width,
-            height: slot.height,
-            stride: slot.stride,
-            channels,
+            width: offer.width,
+            height: offer.height,
+            stride: offer.stride,
+            channels: offer.channels,
             orientation: orientation(output.transform, slot.y_invert),
-            data: Pixels::Mapped(mapping),
+            data,
         });
     }
     Ok(frames)
@@ -309,19 +295,24 @@ impl Output {
     }
 }
 
-/// One output's frame as it comes together.
-#[derive(Default)]
-struct Slot {
-    /// Set together with the geometry below, from the first buffer type
-    /// offered whose format the downscale can read.
-    channels: Option<[u32; 3]>,
-    format: Option<wl_shm::Format>,
+/// A buffer type the compositor offered, in a format the downscale can read.
+#[derive(Clone, Copy)]
+struct Offer {
+    format: wl_shm::Format,
+    channels: [u32; 3],
     width: u32,
     height: u32,
     stride: u32,
+}
+
+/// One output's frame as it comes together.
+#[derive(Default)]
+struct Slot {
+    /// The first usable buffer type offered.
+    offer: Option<Offer>,
     y_invert: bool,
+    /// The buffer's memory, set once the copy has been requested.
     file: Option<File>,
-    requested: bool,
     /// Nothing more is coming for this frame: it is ready, failed, or was
     /// given up on.
     finished: bool,
@@ -346,27 +337,25 @@ impl State {
         qh: &QueueHandle<Self>,
     ) {
         let slot = &mut self.outputs[index].slot;
-        if slot.requested || slot.finished {
+        if slot.file.is_some() || slot.finished {
             return;
         }
-        let size = slot.stride as u64 * slot.height as u64;
-        let (Some(format), Ok(pool_size)) = (slot.format, i32::try_from(size)) else {
-            return self.finish(index, frame, false);
-        };
+        let Some(offer) = slot.offer else { return self.finish(index, frame, false) };
+        let size = offer.stride as u64 * offer.height as u64;
+        let Ok(pool_size) = i32::try_from(size) else { return self.finish(index, frame, false) };
         let Some(fd) = memfd(size) else { return self.finish(index, frame, false) };
         let pool = self.shm.create_pool(fd.as_fd(), pool_size, qh, ());
         let buffer = pool.create_buffer(
             0,
-            slot.width as i32,
-            slot.height as i32,
-            slot.stride as i32,
-            format,
+            offer.width as i32,
+            offer.height as i32,
+            offer.stride as i32,
+            offer.format,
             qh,
             (),
         );
         pool.destroy();
         slot.file = Some(File::from(fd));
-        slot.requested = true;
         frame.copy(&buffer);
     }
 
@@ -397,15 +386,11 @@ impl Dispatch<ZwlrScreencopyFrameV1, usize> for State {
         match event {
             Event::Buffer { format, width, height, stride } => {
                 let slot = &mut state.outputs[index].slot;
-                if slot.format.is_none()
+                if slot.offer.is_none()
                     && let WEnum::Value(format) = format
                     && let Some(channels) = channel_shifts(format)
                 {
-                    slot.format = Some(format);
-                    slot.channels = Some(channels);
-                    slot.width = width;
-                    slot.height = height;
-                    slot.stride = stride;
+                    slot.offer = Some(Offer { format, channels, width, height, stride });
                 }
                 // Before version 3 this is the only buffer type offered;
                 // from 3 on the list ends with buffer_done.

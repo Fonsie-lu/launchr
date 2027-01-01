@@ -3,6 +3,7 @@
 //! Backed by a tab separated file so it stays trivially inspectable:
 //! `count \t last_used_unix \t desktop_id`
 
+use crate::config::xdg_dir;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::fs::{self, File};
@@ -18,7 +19,9 @@ pub struct Usage {
 
 impl Usage {
     pub fn load() -> Self {
-        store_path().map_or_else(Self::default, Self::load_from)
+        xdg_dir("XDG_DATA_HOME", ".local/share").map_or_else(Self::default, |base| {
+            Self::load_from(base.join("launchr").join("usage.tsv"))
+        })
     }
 
     /// The store at `path`, which is also where `record` writes it back. A
@@ -76,11 +79,7 @@ impl Usage {
             file.write_all(out.as_bytes())?;
             file.sync_all()
         });
-        if written.is_err() {
-            let _ = fs::remove_file(&tmp);
-            return;
-        }
-        if fs::rename(&tmp, path).is_err() {
+        if written.and_then(|()| fs::rename(&tmp, path)).is_err() {
             let _ = fs::remove_file(&tmp);
             return;
         }
@@ -96,14 +95,6 @@ fn parse_line(line: &str) -> Option<(String, (u32, u64))> {
     let (count, last, id) = (cols.next()?, cols.next()?, cols.next()?);
     let (count, last) = (count.parse().ok()?, last.parse().ok()?);
     (!id.is_empty()).then(|| (id.to_owned(), (count, last)))
-}
-
-fn store_path() -> Option<PathBuf> {
-    let base = std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))?;
-    Some(base.join("launchr").join("usage.tsv"))
 }
 
 #[cfg(test)]

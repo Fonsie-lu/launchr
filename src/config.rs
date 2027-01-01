@@ -13,6 +13,7 @@
 
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
+use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 
 pub struct Config {
@@ -57,29 +58,25 @@ impl Config {
     /// Applies `~/.config/launchr.json` on top of `self`. Called before
     /// `cli::parse_args`, so a CLI flag still wins over the file.
     pub fn with_file_overrides(self) -> Self {
-        self.overridden_by(load())
+        match xdg_dir("XDG_CONFIG_HOME", ".config") {
+            Some(dir) => self.overridden_by(load_from(&dir.join("launchr.json"))),
+            None => self,
+        }
     }
 
-    fn overridden_by(mut self, file: FileOverrides) -> Self {
-        self.colors = file.colors;
-        self.appimages = file.appimages;
-        if let Some(v) = file.font_size {
-            self.font_size = v;
+    fn overridden_by(self, file: FileOverrides) -> Self {
+        Self {
+            colors: file.colors,
+            appimages: file.appimages,
+            font_size: file.font_size.unwrap_or(self.font_size),
+            lines: file.lines.unwrap_or(self.lines),
+            dim: file.dim.unwrap_or(self.dim),
+            blur: file.blur.unwrap_or(self.blur),
+            ..self
         }
-        if let Some(v) = file.lines {
-            self.lines = v;
-        }
-        if let Some(v) = file.dim {
-            self.dim = v;
-        }
-        if let Some(v) = file.blur {
-            self.blur = v;
-        }
-        self
     }
 }
 
-#[derive(Clone)]
 pub struct Colors {
     pub background: String,
     pub panel: String,
@@ -104,7 +101,6 @@ impl Default for Colors {
     }
 }
 
-#[derive(Clone)]
 pub struct AppImageConfig {
     pub name: String,
     pub path: PathBuf,
@@ -112,7 +108,7 @@ pub struct AppImageConfig {
 }
 
 /// An AppImage's icon: a name looked up in the icon theme, or an image file.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub enum Icon {
     Name(String),
     File(PathBuf),
@@ -165,8 +161,8 @@ impl Fields {
     }
 
     fn nested(&mut self, key: &str) -> Option<Fields> {
-        let value = self.map.remove(key).filter(|value| !value.is_null())?;
-        Fields::new(value, format!("{}{key}", self.prefix))
+        let map = self.take(key)?;
+        Some(Fields { map, prefix: format!("{}{key}.", self.prefix) })
     }
 
     fn finish(self) {
@@ -240,19 +236,34 @@ fn read_appimage(mut fields: Fields) -> Option<AppImageConfig> {
 
 /// Accepted ranges, shared with `cli::parse_args` so a value set in the file
 /// and the same value set by a flag are clamped identically.
-pub const FONT_SIZE: std::ops::RangeInclusive<u32> = 8..=60;
-pub const LINES: std::ops::RangeInclusive<usize> = 1..=50;
-pub const DIM: std::ops::RangeInclusive<f64> = 0.0..=1.0;
-pub const MAX_BLUR: u32 = 200;
+pub const FONT_SIZE: RangeInclusive<u32> = 8..=60;
+pub const LINES: RangeInclusive<usize> = 1..=50;
+pub const DIM: RangeInclusive<f64> = 0.0..=1.0;
+pub const BLUR: RangeInclusive<u32> = 0..=200;
 /// Flag-only, but kept beside the others so every accepted range is in one
 /// place.
-pub const WIDTH: std::ops::RangeInclusive<i32> = 240..=3000;
+pub const WIDTH: RangeInclusive<i32> = 240..=3000;
 
-fn config_path() -> Option<PathBuf> {
-    let xdg = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).filter(|p| p.is_absolute());
-    let dir =
-        xdg.or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))?;
-    Some(dir.join("launchr.json"))
+/// `value`, or the end of `range` it lies beyond. `Ord::clamp` would leave out
+/// `f64`.
+pub fn clamp<T: PartialOrd + Copy>(value: T, range: RangeInclusive<T>) -> T {
+    let (low, high) = range.into_inner();
+    if value < low {
+        low
+    } else if value > high {
+        high
+    } else {
+        value
+    }
+}
+
+/// The base directory `variable` names, or `fallback` under the home directory
+/// when it is unset or, as the XDG specification wants ignored, relative.
+pub fn xdg_dir(variable: &str, fallback: &str) -> Option<PathBuf> {
+    std::env::var_os(variable)
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(fallback)))
 }
 
 fn expand_tilde(path: &str) -> PathBuf {
@@ -280,15 +291,8 @@ pub fn rgb_triplet(hex: &str) -> String {
     format!("{r}, {g}, {b}")
 }
 
-fn load() -> FileOverrides {
-    match config_path() {
-        Some(path) => load_from(&path),
-        None => FileOverrides::default(),
-    }
-}
-
-/// The body of [`load`], split out so the tests can point it at a file of
-/// their own instead of the caller's home directory.
+/// Read the file at `path` — a parameter so the tests can point it at a file
+/// of their own instead of the caller's home directory.
 fn load_from(path: &Path) -> FileOverrides {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
@@ -309,12 +313,10 @@ fn load_from(path: &Path) -> FileOverrides {
     let mut file = Fields { map, prefix: String::new() };
     let overrides = FileOverrides {
         colors: read_colors(file.nested("colors")),
-        font_size: file
-            .take::<u32>("font_size")
-            .map(|v| v.clamp(*FONT_SIZE.start(), *FONT_SIZE.end())),
-        lines: file.take::<usize>("lines").map(|v| v.clamp(*LINES.start(), *LINES.end())),
-        dim: file.take::<f64>("dim").map(|v| v.clamp(*DIM.start(), *DIM.end())),
-        blur: file.take::<u32>("blur").map(|v| v.min(MAX_BLUR)),
+        font_size: file.take("font_size").map(|v| clamp(v, FONT_SIZE)),
+        lines: file.take("lines").map(|v| clamp(v, LINES)),
+        dim: file.take("dim").map(|v| clamp(v, DIM)),
+        blur: file.take("blur").map(|v| clamp(v, BLUR)),
         appimages: read_appimages(file.take("appimages")),
     };
     file.finish();

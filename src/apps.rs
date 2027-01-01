@@ -4,7 +4,7 @@
 //! [`Catalog::load`] runs on a worker thread while GTK starts, so nothing in
 //! here may touch GTK: GIO only.
 
-use crate::config::AppImageConfig;
+use crate::config::{AppImageConfig, Icon};
 use crate::matcher;
 use crate::usage::Usage;
 use gio_unix::DesktopAppInfo;
@@ -12,6 +12,7 @@ use gio_unix::prelude::DesktopAppInfoExtManual;
 use gtk4::gio;
 use gtk4::gio::prelude::*;
 use gtk4::glib;
+use std::cell::RefCell;
 use std::ffi::OsString;
 use std::fs::File;
 use std::ops::Deref;
@@ -58,7 +59,6 @@ impl Entry {
 
 /// What activating an entry actually launches. Held in a vec parallel to
 /// `Catalog::entries` so the ranking never has to touch a GIO type.
-#[derive(Clone)]
 pub enum Target {
     Desktop(DesktopApp),
     AppImage(AppImageConfig),
@@ -66,7 +66,6 @@ pub enum Target {
 
 /// A desktop entry as GIO parsed it, built on the catalog worker and used on
 /// the main thread.
-#[derive(Clone)]
 pub struct DesktopApp(DesktopAppInfo);
 
 // SAFETY: GObjects are not `Send` only because the bindings cannot know how a
@@ -91,7 +90,7 @@ impl Deref for DesktopApp {
 pub struct Catalog {
     pub entries: Vec<Entry>,
     pub targets: Vec<Target>,
-    pub usage: Usage,
+    pub usage: RefCell<Usage>,
 }
 
 impl Catalog {
@@ -113,7 +112,7 @@ impl Catalog {
         // this a few tens of thousands of throwaway allocations.
         items.sort_by(|(a, _), (b, _)| a.sort_key().cmp(b.sort_key()));
         let (entries, targets) = items.into_iter().unzip();
-        Self { entries, targets, usage }
+        Self { entries, targets, usage: usage.into() }
     }
 }
 
@@ -124,28 +123,27 @@ fn desktop_item(usage: &Usage, info: gio::AppInfo) -> Option<(Entry, Target)> {
     let name = info.name().to_string();
 
     let mut fields = vec![field(&name, weight::NAME)];
+    let mut add = |text: &str, weight| {
+        if !text.is_empty() {
+            fields.push(field(text, weight));
+        }
+    };
     let generic = with_untranslated(
         info.generic_name().map(|name| words(&name)).unwrap_or_default(),
         info.string("GenericName").map(|raw| words(&raw)),
     );
-    if !generic.is_empty() {
-        fields.push(field(&generic, weight::GENERIC_NAME));
-    }
+    add(&generic, weight::GENERIC_NAME);
     // `None` for a desktop file without an `Exec=` line, which GIO still
     // lists when it is D-Bus activatable.
     if let Some(exec) = info.executable().as_deref().and_then(Path::file_name) {
-        fields.push(field(&exec.to_string_lossy(), weight::EXECUTABLE));
+        add(&exec.to_string_lossy(), weight::EXECUTABLE);
     }
     let keywords = with_untranslated(
         info.keywords().iter().map(|word| words(word)).collect::<Vec<_>>().join(" "),
         info.string("Keywords").map(|raw| words(&raw)),
     );
-    if !keywords.is_empty() {
-        fields.push(field(&keywords, weight::KEYWORDS));
-    }
-    if let Some(comment) = info.description().filter(|s| !s.is_empty()) {
-        fields.push(field(&comment, weight::COMMENT));
-    }
+    add(&keywords, weight::KEYWORDS);
+    add(&info.description().unwrap_or_default(), weight::COMMENT);
 
     let (count, last_used) = usage.get(&id);
     Some((Entry { id, name, fields, count, last_used }, Target::Desktop(DesktopApp(info))))
@@ -243,6 +241,17 @@ fn exec_line(path: &Path) -> OsString {
 }
 
 impl Target {
+    /// The icon to show beside the name, if the target has one of its own.
+    pub fn icon(&self) -> Option<gio::Icon> {
+        match self {
+            Target::Desktop(info) => info.icon(),
+            Target::AppImage(app) => app.icon.as_ref().map(|icon| match icon {
+                Icon::Name(name) => gio::ThemedIcon::new(name).upcast(),
+                Icon::File(path) => gio::FileIcon::new(&gio::File::for_path(path)).upcast(),
+            }),
+        }
+    }
+
     /// Start the target with `env`'s original values restored. `context` is
     /// the display's launch context. The error names what failed to start.
     ///
